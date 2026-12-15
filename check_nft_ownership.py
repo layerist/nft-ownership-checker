@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Robust high-throughput ERC-721 ownership checker (JSON-RPC batch edition) v4.3.
+Robust high-throughput ERC-721 ownership checker (JSON-RPC batch edition) v4.4.
 
 Checks whether every wallet owns at least one token in any supplied ERC-721
 contract by calling balanceOf(address) through batched eth_call requests.
@@ -39,7 +39,7 @@ Dependencies:
     python -m pip install requests
 
 Optional:
-    python -m pip install web3   # enables EIP-55 checksum validation/output
+    python -m pip install web3   # enables EIP-55 checksummed output
 """
 
 from __future__ import annotations
@@ -64,7 +64,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Mapping, Optional, Sequence
+from typing import Any, Iterable, Iterator, Mapping, Optional, Sequence, TypeVar
 from urllib.parse import urlsplit
 from concurrent.futures import CancelledError, FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 
@@ -77,13 +77,15 @@ except ImportError:  # web3 is optional; raw JSON-RPC does not require it
     Web3 = None  # type: ignore[assignment]
 
 
-VERSION = "4.3"
+VERSION = "4.4"
 BALANCE_OF_SELECTOR = "70a08231"
 WRITE_SENTINEL = object()
 STATE_SCHEMA = 2
+T = TypeVar("T")
 RETRYABLE_HTTP_STATUSES = {408, 425, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524}
 
 STOP_EVENT = threading.Event()
+STOP_SIGNAL: Optional[int] = None
 THREAD_LOCAL = threading.local()
 SESSION_REGISTRY: set[requests.Session] = set()
 SESSION_REGISTRY_LOCK = threading.Lock()
@@ -336,7 +338,7 @@ class RpcPool:
     @contextmanager
     def lease(self, *, exclude_urls: Optional[set[str]] = None) -> Iterator[RpcNode]:
         while True:
-            if STOP_EVENT.is_set():
+            if stop_requested():
                 raise StopRequested("stopped")
 
             active = [
@@ -400,7 +402,7 @@ class RpcPool:
                 base = max(0.05, cfg.base_delay)
                 cooldown = min(cfg.max_delay, base * (1.55**exponent))
 
-            cooldown *= random.uniform(0.85, 1.15)
+            cooldown = min(cfg.max_delay, cooldown * random.uniform(0.85, 1.15))
             if retry_after is not None:
                 cooldown = max(cooldown, retry_after)
             node.cooldown_until = max(node.cooldown_until, now + cooldown)
@@ -433,11 +435,19 @@ def setup_logging(log_file: Path, level: str) -> None:
     )
 
 
+def stop_requested() -> bool:
+    return STOP_SIGNAL is not None or STOP_EVENT.is_set()
+
+
 def install_signal_handlers() -> None:
+    if threading.current_thread() is not threading.main_thread():
+        return
+
     def handler(signum: int, _frame: object) -> None:
-        if not STOP_EVENT.is_set():
-            logging.warning("Signal %s received; stopping cleanly...", signum)
-            STOP_EVENT.set()
+        # A Python signal can interrupt logging or Event.wait while their locks
+        # are held by this thread. Only assign a flag here; poll it outside.
+        global STOP_SIGNAL
+        STOP_SIGNAL = signum
 
     signal.signal(signal.SIGINT, handler)
     if hasattr(signal, "SIGTERM"):
@@ -474,16 +484,21 @@ def truncate_error(value: Any, limit: int = 500) -> str:
 
 
 def backoff_delay(base: float, maximum: float, attempt: int) -> float:
-    raw = min(maximum, max(base, 0.01) * (1.8 ** max(0, attempt - 1)))
-    return raw * random.uniform(0.75, 1.25)
+    # Cap the exponent before evaluating it, even for extreme retry counts.
+    raw = min(maximum, max(base, 0.01) * (1.8 ** min(1024, max(0, attempt - 1))))
+    return min(maximum, raw * random.uniform(0.75, 1.25))
 
 
 def interruptible_sleep(seconds: float) -> None:
-    if seconds > 0:
-        STOP_EVENT.wait(seconds)
+    deadline = time.monotonic() + max(0.0, seconds)
+    while not stop_requested():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        STOP_EVENT.wait(min(remaining, 0.25))
 
 
-def chunked(items: Sequence[str], size: int) -> Iterator[Sequence[str]]:
+def chunked(items: Sequence[T], size: int) -> Iterator[Sequence[T]]:
     for i in range(0, len(items), size):
         yield items[i:i + size]
 
@@ -581,6 +596,7 @@ def close_all_sessions() -> None:
     with SESSION_REGISTRY_LOCK:
         sessions = list(SESSION_REGISTRY)
         SESSION_REGISTRY.clear()
+    THREAD_LOCAL.sessions = {}
     for session in sessions:
         try:
             session.close()
@@ -593,7 +609,6 @@ def is_throttle_text(text: str) -> bool:
     return any(
         token in msg
         for token in (
-            "429",
             "rate limit",
             "rate-limit",
             "too many requests",
@@ -621,7 +636,6 @@ def is_batch_limit_text(text: str) -> bool:
             "content length",
             "maximum batch",
             "max batch",
-            "413",
         )
     )
 
@@ -645,15 +659,6 @@ def is_retryable_text(text: str) -> bool:
             "econnreset",
             "connection reset",
             "try again",
-            "408",
-            "425",
-            "429",
-            "500",
-            "502",
-            "503",
-            "504",
-            "-32005",
-            "-32603",
         )
     )
 
@@ -668,6 +673,51 @@ def json_rpc_error_text(item: Mapping[str, Any]) -> str:
     return truncate_error(error)
 
 
+def rpc_error_flags(item: Mapping[str, Any]) -> tuple[bool, bool, bool]:
+    """Return (retryable, throttled, oversized), excluding arbitrary error data."""
+    error = item.get("error")
+    if not isinstance(error, Mapping):
+        return True, False, False
+    code = error.get("code")
+    message = str(error.get("message", ""))
+    throttled = code in (429, -32005) or is_throttle_text(message)
+    oversized = code == 413 or is_batch_limit_text(message)
+    if code == 3 or "execution reverted" in message.lower():
+        return False, False, False
+    retryable = (
+        throttled or oversized or code == -32603
+        or (isinstance(code, int) and code in RETRYABLE_HTTP_STATUSES)
+        or is_retryable_text(message)
+    )
+    return retryable, throttled, oversized
+
+
+def valid_rpc_envelope(item: Mapping[str, Any]) -> bool:
+    if item.get("jsonrpc", "2.0") != "2.0":
+        return False
+    if ("result" in item) == ("error" in item):
+        return False
+    if "error" in item:
+        error = item["error"]
+        return (
+            isinstance(error, Mapping)
+            and type(error.get("code")) is int
+            and isinstance(error.get("message"), str)
+        )
+    return True
+
+
+def validate_rpc_result(method: str, value: Any) -> None:
+    # Validate before committing a batch item, so malformed provider responses
+    # can be retried individually instead of becoming permanent failures.
+    if method == "eth_call":
+        parse_uint256_hex(value)
+    elif method == "eth_getCode":
+        has_contract_code(value)
+    elif method in {"eth_chainId", "eth_blockNumber"}:
+        parse_quantity(value, field_name=method)
+
+
 def make_rpc_call(call_id: int, method: str, params: list[Any]) -> dict[str, Any]:
     return {"jsonrpc": "2.0", "id": call_id, "method": method, "params": params}
 
@@ -678,6 +728,8 @@ def index_rpc_responses(
     mapped: dict[int, dict[str, Any]] = {}
     duplicates: set[int] = set()
     for item in responses:
+        if not isinstance(item, dict):
+            continue
         try:
             call_id = item.get("id")
             # JSON-RPC ids are strings, numbers, or null; our own ids are
@@ -717,7 +769,7 @@ def rpc_request_to_node(
     expect_batch: bool,
     retry_request: bool = False,
 ) -> tuple[dict[str, Any] | list[dict[str, Any]], float]:
-    if STOP_EVENT.is_set():
+    if stop_requested():
         raise StopRequested("stopped")
 
     session = get_session(cfg, node.url)
@@ -735,19 +787,23 @@ def rpc_request_to_node(
         # Force a fresh pool/connection on the next attempt. This helps with
         # broken keep-alive sockets, stale DNS, and provider-side disconnects.
         discard_thread_session(node.url)
-        text = truncate_error(str(exc).replace(node.url, redact_url(node.url)))
+        text = type(exc).__name__
         raise RpcRequestError(
             f"transport error: {text}",
             retryable=True,
-            throttled=is_throttle_text(text),
-        ) from exc
+        ) from None
 
     latency = time.monotonic() - started
+    retry_after = parse_retry_after(response.headers.get("Retry-After"), cfg.max_retry_after)
+    # Even HTTP 200 responses and batch-size rejections can carry an explicit
+    # Retry-After. Respect it for subsequent requests, regardless of body shape.
+    if retry_after is not None:
+        with node.lock:
+            node.cooldown_until = max(node.cooldown_until, time.monotonic() + retry_after)
 
     if response.status_code != 200:
         body = truncate_error(response.text)
         text = f"HTTP {response.status_code}: {body}"
-        retry_after = parse_retry_after(response.headers.get("Retry-After"), cfg.max_retry_after)
         throttled = response.status_code == 429 or is_throttle_text(text)
         batch_too_large = response.status_code == 413 or is_batch_limit_text(text)
         retryable = response.status_code in RETRYABLE_HTTP_STATUSES or throttled or batch_too_large or is_retryable_text(text)
@@ -769,12 +825,18 @@ def rpc_request_to_node(
         ) from exc
 
     if expect_batch and not isinstance(data, list):
-        error_text = json_rpc_error_text(data) if isinstance(data, Mapping) and "error" in data else truncate_error(data)
+        if isinstance(data, Mapping) and "error" in data:
+            error_text = json_rpc_error_text(data)
+            retryable, throttled, oversized = rpc_error_flags(data)
+        else:
+            error_text = truncate_error(data)
+            retryable, throttled, oversized = True, False, False
         raise RpcRequestError(
             f"RPC returned non-batch response: {error_text}",
-            retryable=is_retryable_text(error_text),
-            throttled=is_throttle_text(error_text),
-            batch_too_large=is_batch_limit_text(error_text),
+            retryable=retryable,
+            throttled=throttled,
+            batch_too_large=oversized,
+            retry_after=retry_after,
         )
 
     if not expect_batch and not isinstance(data, dict):
@@ -802,6 +864,7 @@ def rpc_batch(
     payload: list[dict[str, Any]],
     *,
     _split_depth: int = 0,
+    _resend: bool = False,
 ) -> list[dict[str, Any]]:
     """Execute a JSON-RPC batch with per-item retries and provider failover.
 
@@ -814,7 +877,7 @@ def rpc_batch(
     """
     if not payload:
         return []
-    if STOP_EVENT.is_set():
+    if stop_requested():
         raise StopRequested("stopped")
 
     call_ids: list[int] = []
@@ -838,7 +901,7 @@ def rpc_batch(
         for group_index, group in enumerate(chunked(payload, learned_limit)):
             if group_index:
                 pool.metrics.add_split()
-            combined.extend(rpc_batch(cfg, list(group), _split_depth=_split_depth + 1))
+            combined.extend(rpc_batch(cfg, list(group), _split_depth=_split_depth + 1, _resend=_resend))
         return combined
 
     remaining: dict[int, dict[str, Any]] = {
@@ -851,17 +914,17 @@ def rpc_batch(
     # 80 calls should be eligible again after some calls succeeded elsewhere
     # and the unresolved subset has fallen below 80.
     batch_limit_nodes: dict[str, int] = {}
-    rejected_batch_size: Optional[int] = None
+    permanent_nodes: set[str] = set()
 
     for attempt in range(1, cfg.max_retries + 1):
         if not remaining:
             break
-        if STOP_EVENT.is_set():
+        if stop_requested():
             raise StopRequested("stopped")
 
         current_payload = list(remaining.values())
         # Only exclude providers that rejected this size or a smaller one.
-        excluded_nodes = {
+        excluded_nodes = permanent_nodes | {
             url for url, rejected_size in batch_limit_nodes.items()
             if len(current_payload) >= rejected_size
         }
@@ -879,7 +942,7 @@ def rpc_batch(
                         node,
                         current_payload,
                         expect_batch=True,
-                        retry_request=attempt > 1 or _split_depth > 0,
+                        retry_request=attempt > 1 or _resend,
                     )
                 except RpcRequestError as exc:
                     pool.metrics.add_failure(throttled=exc.throttled)
@@ -897,19 +960,17 @@ def rpc_batch(
                         last_errors[call_id] = error_text
 
                     if exc.batch_too_large and len(current_payload) > 1:
-                        rejected_batch_size = (
-                            len(current_payload) if rejected_batch_size is None
-                            else min(rejected_batch_size, len(current_payload))
-                        )
                         batch_limit_nodes[node.url] = min(
                             batch_limit_nodes.get(node.url, len(current_payload)),
                             len(current_payload),
                         )
-                        if len(batch_limit_nodes) >= len(pool.active_nodes()):
-                            break
 
-                    if not exc.retryable and not exc.batch_too_large and len(pool.active_nodes()) <= 1:
-                        break
+                    if not exc.retryable and not exc.batch_too_large:
+                        # A permanent HTTP/provider error should not consume
+                        # every retry on the same endpoint.
+                        permanent_nodes.add(node.url)
+                        if all(n.url in permanent_nodes for n in pool.active_nodes()):
+                            break
                     continue
 
                 assert isinstance(raw, list)
@@ -921,15 +982,9 @@ def rpc_batch(
                 batch_errors = [
                     json_rpc_error_text(item)
                     for item in data
-                    if "error" in item and is_batch_limit_text(json_rpc_error_text(item))
+                    if "error" in item and rpc_error_flags(item)[2]
                 ]
-                if len(current_payload) > 1 and batch_errors and (
-                    len(data) == 1 or len(batch_errors) == len(data)
-                ):
-                    rejected_batch_size = (
-                        len(current_payload) if rejected_batch_size is None
-                        else min(rejected_batch_size, len(current_payload))
-                    )
+                if len(current_payload) > 1 and batch_errors and len(batch_errors) == len(data):
                     batch_limit_nodes[node.url] = min(
                         batch_limit_nodes.get(node.url, len(current_payload)),
                         len(current_payload),
@@ -937,8 +992,6 @@ def rpc_batch(
                     for call_id in remaining:
                         last_errors[call_id] = batch_errors[0]
                     pool.metrics.add_failure(throttled=False)
-                    if len(batch_limit_nodes) >= len(pool.active_nodes()):
-                        break
                     continue
 
                 mapped, duplicates = index_rpc_responses(data)
@@ -946,6 +999,7 @@ def rpc_batch(
                 missing_count = 0
                 retryable_error_count = 0
                 throttled = False
+                oversized_count = 0
 
                 for call_id in list(remaining):
                     if call_id in duplicates:
@@ -959,30 +1013,45 @@ def rpc_batch(
                         missing_count += 1
                         continue
 
-                    if ("result" in item) == ("error" in item):
-                        last_errors[call_id] = "malformed JSON-RPC response: expected result or error"
+                    if not valid_rpc_envelope(item):
+                        last_errors[call_id] = "malformed JSON-RPC response envelope"
                         missing_count += 1
                         continue
 
                     if "error" in item:
                         error_text = json_rpc_error_text(item)
-                        if is_retryable_text(error_text) or is_batch_limit_text(error_text):
+                        retryable, item_throttled, oversized = rpc_error_flags(item)
+                        if retryable:
                             last_errors[call_id] = error_text
                             retryable_error_count += 1
-                            throttled = throttled or is_throttle_text(error_text)
+                            throttled = throttled or item_throttled
+                            oversized_count += int(oversized)
+                            continue
+                    else:
+                        try:
+                            validate_rpc_result(remaining[call_id]["method"], item["result"])
+                        except ValueError as exc:
+                            last_errors[call_id] = truncate_error(exc)
+                            missing_count += 1
                             continue
 
                     final[call_id] = item
                     remaining.pop(call_id, None)
                     last_errors.pop(call_id, None)
 
+                if oversized_count and len(current_payload) > 1:
+                    batch_limit_nodes[node.url] = min(
+                        batch_limit_nodes.get(node.url, len(current_payload)),
+                        len(current_payload),
+                    )
                 if missing_count or retryable_error_count:
                     pool.metrics.add_semantic_retry(
                         missing=missing_count,
                         retryable_errors=retryable_error_count,
                     )
                     pool.metrics.add_failure(throttled=throttled)
-                    RpcPool.mark_failure(cfg, node, throttled=throttled)
+                    if missing_count or retryable_error_count != oversized_count or throttled:
+                        RpcPool.mark_failure(cfg, node, throttled=throttled)
                 else:
                     RpcPool.mark_success(node, latency)
 
@@ -998,11 +1067,11 @@ def rpc_batch(
 
     if remaining and batch_limit_nodes and len(remaining) > 1:
         unresolved_payload = list(remaining.values())
-        # Keep a shared limit so the next wallet starts with working batches.
-        # Only learn globally if all active providers were tried and rejected.
-        if (rejected_batch_size is not None
-                and len(batch_limit_nodes) >= len(pool.active_nodes())):
-            pool.note_batch_rejected(rejected_batch_size)
+        # All active providers must have rejected the *current* size or a
+        # smaller one before changing the shared batch limit.
+        active = pool.active_nodes()
+        if active and all(batch_limit_nodes.get(n.url, math.inf) <= len(remaining) for n in active):
+            pool.note_batch_rejected(len(remaining))
         midpoint = len(unresolved_payload) // 2
         if midpoint > 0:
             pool.metrics.add_split()
@@ -1015,8 +1084,8 @@ def rpc_batch(
                 len(right_payload),
                 _split_depth + 1,
             )
-            left = rpc_batch(cfg, left_payload, _split_depth=_split_depth + 1)
-            right = rpc_batch(cfg, right_payload, _split_depth=_split_depth + 1)
+            left = rpc_batch(cfg, left_payload, _split_depth=_split_depth + 1, _resend=True)
+            right = rpc_batch(cfg, right_payload, _split_depth=_split_depth + 1, _resend=True)
             split_mapped = response_by_id(left + right)
             for call_id in list(remaining):
                 if call_id in split_mapped:
@@ -1034,7 +1103,7 @@ def rpc_batch(
             remaining.pop(call_id, None)
 
     return [
-        final.get(call_id, synthetic_rpc_error(call_id, "internal batch result missing"))
+        final[call_id] if call_id in final else synthetic_rpc_error(call_id, "internal batch result missing")
         for call_id in call_ids
     ]
 
@@ -1051,7 +1120,8 @@ def rpc_single_direct(
     last_error = "unknown RPC error"
 
     for attempt in range(1, cfg.health_retries + 1):
-        if STOP_EVENT.is_set():
+        interruptible_sleep(node.next_ready_delay(time.monotonic()))
+        if stop_requested():
             raise StopRequested("stopped")
         try:
             raw, latency = rpc_request_to_node(
@@ -1063,9 +1133,7 @@ def rpc_single_direct(
             )
             assert isinstance(raw, dict)
             mapped, duplicates = index_rpc_responses([raw])
-            if duplicates or call_id not in mapped or (
-                ("result" in raw) == ("error" in raw)
-            ):
+            if duplicates or call_id not in mapped or not valid_rpc_envelope(raw):
                 last_error = "invalid JSON-RPC response ID or missing/ambiguous result"
                 if attempt >= cfg.health_retries:
                     break
@@ -1073,8 +1141,17 @@ def rpc_single_direct(
                 continue
             if "error" in raw:
                 error_text = json_rpc_error_text(raw)
-                if is_retryable_text(error_text) and attempt < cfg.health_retries:
+                if rpc_error_flags(raw)[0] and attempt < cfg.health_retries:
                     last_error = error_text
+                    interruptible_sleep(backoff_delay(cfg.base_delay, cfg.max_delay, attempt))
+                    continue
+            if "result" in raw:
+                try:
+                    validate_rpc_result(method, raw["result"])
+                except ValueError as exc:
+                    last_error = truncate_error(exc)
+                    if attempt >= cfg.health_retries:
+                        break
                     interruptible_sleep(backoff_delay(cfg.base_delay, cfg.max_delay, attempt))
                     continue
             with node.lock:
@@ -1109,6 +1186,9 @@ def probe_batch_support(cfg: Config, node: RpcNode, expected_chain_id: int) -> N
     last_error = "batch probe failed"
 
     for attempt in range(1, cfg.health_retries + 1):
+        interruptible_sleep(node.next_ready_delay(time.monotonic()))
+        if stop_requested():
+            raise StopRequested("stopped")
         try:
             raw, latency = rpc_request_to_node(
                 cfg,
@@ -1122,11 +1202,15 @@ def probe_batch_support(cfg: Config, node: RpcNode, expected_chain_id: int) -> N
                 item for item in raw if isinstance(item, dict)
             )
             if duplicates or set(mapped) != {101, 102}:
-                raise RuntimeError("batch probe returned missing/duplicate ids")
+                raise RpcRequestError("batch probe returned missing/duplicate ids", retryable=True)
             for call_id in (101, 102):
                 item = mapped[call_id]
+                if not valid_rpc_envelope(item):
+                    raise RpcRequestError("malformed batch probe response", retryable=True)
                 if "error" in item:
-                    raise RuntimeError(json_rpc_error_text(item))
+                    retryable, throttled, oversized = rpc_error_flags(item)
+                    raise RpcRequestError(json_rpc_error_text(item), retryable=retryable,
+                                          throttled=throttled, batch_too_large=oversized)
                 chain_id = parse_quantity(item.get("result"), field_name="eth_chainId")
                 if chain_id != expected_chain_id:
                     raise RuntimeError(
@@ -1135,9 +1219,11 @@ def probe_batch_support(cfg: Config, node: RpcNode, expected_chain_id: int) -> N
             with node.lock:
                 node.latency_ema = node.latency_ema * 0.50 + latency * 0.50
             return
+        except StopRequested:
+            raise
         except (RpcRequestError, RuntimeError, ValueError) as exc:
             last_error = truncate_error(exc)
-            retryable = isinstance(exc, RpcRequestError) and exc.retryable
+            retryable = isinstance(exc, ValueError) or (isinstance(exc, RpcRequestError) and exc.retryable)
             if attempt >= cfg.health_retries or not retryable:
                 break
             delay = exc.retry_after if isinstance(exc, RpcRequestError) and exc.retry_after is not None else backoff_delay(cfg.base_delay, cfg.max_delay, attempt)
@@ -1263,20 +1349,13 @@ def extract_first_token(line: str) -> str:
 
 def normalize_evm_address(value: str) -> Optional[str]:
     token = value.strip()
-    if Web3 is not None:
-        try:
-            if Web3.is_address(token):
-                return Web3.to_checksum_address(token)
-            return None
-        except (TypeError, ValueError):
-            return None
-
     clean = token[2:] if token.lower().startswith("0x") else token
     if len(clean) != 40:
         return None
     if any(char not in "0123456789abcdefABCDEF" for char in clean):
         return None
-    return "0x" + clean.lower()
+    normalized = "0x" + clean.lower()
+    return Web3.to_checksum_address(normalized) if Web3 is not None else normalized
 
 
 def validate_addresses(items: Iterable[str], *, label: str) -> list[str]:
@@ -1348,22 +1427,31 @@ def _parse_result_counters(row: Mapping[str, Any]) -> Optional[tuple[int, int, i
     return checked, failed, total
 
 
-def _resume_row_address(row: Mapping[str | None, Any], kind: str) -> Optional[str]:
+def _resume_row_address(
+    row: Mapping[str | None, Any], kind: str, *,
+    expected_total: Optional[int] = None, allow_partial_false: bool = True,
+) -> Optional[str]:
     # A DictReader row with extra/missing columns is not a complete result.
     if None in row or any(value is None for value in row.values()):
+        return None
+    # Surrogateescaped bytes indicate a damaged UTF-8 record.
+    if any(not value.isascii() and any(0xDC80 <= ord(char) <= 0xDCFF for char in value)
+           for value in row.values()):
         return None
     address = normalize_evm_address((row.get("address") or "").strip())
     counters = _parse_result_counters(row)
     if address is None or counters is None:
         return None
     checked, failed, total = counters
+    if total == 0 or (expected_total is not None and total != expected_total):
+        return None
     if kind == "output":
         ownership = (row.get("owns_nft") or "").strip().lower()
         if ownership not in {"true", "false"} or checked == 0:
             return None
         # A conclusive negative must have visited every contract. True may
         # legitimately short-circuit before finishing the complete list.
-        if ownership == "false" and checked + failed != total:
+        if ownership == "false" and (checked + failed != total or (failed and not allow_partial_false)):
             return None
     elif not (row.get("error") or "").strip():
         return None
@@ -1378,7 +1466,18 @@ def _resume_header(kind: str) -> list[str]:
     raise ValueError(f"unknown CSV kind: {kind}")
 
 
-def load_addresses_from_csv(path: Path, *, kind: str) -> tuple[set[str], bool]:
+def complete_csv_lines(source: Iterable[str]) -> Iterator[str]:
+    # All records written by this checker end in a newline. A missing final
+    # newline may mean a numeric counter or error field was only partly written.
+    for line in source:
+        if line.endswith(("\n", "\r")):
+            yield line
+
+
+def load_addresses_from_csv(
+    path: Path, *, kind: str, expected_total: Optional[int] = None,
+    allow_partial_false: bool = True,
+) -> tuple[set[str], bool]:
     """Read resumable records, reporting whether the CSV needs safe repair."""
     if not path.exists() or path.stat().st_size == 0:
         return set(), False
@@ -1388,8 +1487,8 @@ def load_addresses_from_csv(path: Path, *, kind: str) -> tuple[set[str], bool]:
     malformed_rows = 0
     parse_error = False
     try:
-        with path.open("r", encoding="utf-8-sig", newline="") as file:
-            reader = csv.DictReader(file, strict=True)
+        with path.open("r", encoding="utf-8-sig", errors="surrogateescape", newline="") as file:
+            reader = csv.DictReader(complete_csv_lines(file), strict=True)
             if reader.fieldnames != expected_header:
                 raise RuntimeError(
                     f"Unexpected CSV header in {path}: {reader.fieldnames!r}; "
@@ -1397,7 +1496,8 @@ def load_addresses_from_csv(path: Path, *, kind: str) -> tuple[set[str], bool]:
                 )
             try:
                 for row in reader:
-                    address = _resume_row_address(row, kind)
+                    address = _resume_row_address(row, kind, expected_total=expected_total,
+                                                  allow_partial_false=allow_partial_false)
                     if address is None:
                         malformed_rows += 1
                     else:
@@ -1419,7 +1519,10 @@ def load_addresses_from_csv(path: Path, *, kind: str) -> tuple[set[str], bool]:
     return completed, malformed_rows > 0 or parse_error or not ends_in_newline
 
 
-def repair_resume_csv(path: Path, *, kind: str, fsync_writes: bool) -> None:
+def repair_resume_csv(
+    path: Path, *, kind: str, fsync_writes: bool,
+    expected_total: Optional[int] = None, allow_partial_false: bool = True,
+) -> None:
     """Atomically retain valid CSV rows, dropping torn rows before any append.
 
     In particular, appending after an unterminated quoted field can otherwise
@@ -1432,15 +1535,16 @@ def repair_resume_csv(path: Path, *, kind: str, fsync_writes: bool) -> None:
     dropped = 0
     try:
         with os.fdopen(fd, "w", encoding="utf-8-sig", newline="") as target, \
-                path.open("r", encoding="utf-8-sig", newline="") as source:
-            reader = csv.DictReader(source, strict=True)
+                path.open("r", encoding="utf-8-sig", errors="surrogateescape", newline="") as source:
+            reader = csv.DictReader(complete_csv_lines(source), strict=True)
             if reader.fieldnames != header:
                 raise RuntimeError(f"Unexpected CSV header in {path} during repair")
-            writer = csv.DictWriter(target, fieldnames=header, lineterminator="\n")
+            writer = csv.DictWriter(target, fieldnames=header)
             writer.writeheader()
             try:
                 for row in reader:
-                    if _resume_row_address(row, kind) is not None:
+                    if _resume_row_address(row, kind, expected_total=expected_total,
+                                           allow_partial_false=allow_partial_false) is not None:
                         writer.writerow({key: row[key] for key in header})
                         kept += 1
                     else:
@@ -1524,6 +1628,8 @@ def prepare_resume(
     contracts: Sequence[str],
     effective_contracts: Optional[Sequence[str]] = None,
 ) -> set[str]:
+    if stop_requested():
+        raise StopRequested("stopped")
     if cfg.fresh:
         logging.warning("Fresh mode: clearing prior output, failed, and state files")
         for path in (cfg.output_file, cfg.failed_file, cfg.state_file):
@@ -1531,10 +1637,6 @@ def prepare_resume(
                 path.unlink(missing_ok=True)
             except OSError as exc:
                 raise RuntimeError(f"Cannot clear {path}: {exc}") from exc
-
-    output_addresses, output_needs_repair = load_addresses_from_csv(cfg.output_file, kind="output")
-    failed_addresses, failed_needs_repair = load_addresses_from_csv(cfg.failed_file, kind="failed")
-    existing_rows = bool(output_addresses or failed_addresses)
 
     signature = contracts_fingerprint(
         chain_id,
@@ -1559,6 +1661,23 @@ def prepare_resume(
         and state.get("skip_contract_validation") is True
         and cfg.skip_contract_validation
     )
+
+    matching_state = bool(
+        state and state.get("signature") == signature
+        and (state.get("effective_signature") == effective_signature or safe_legacy_state)
+        and (state.get("schema") == STATE_SCHEMA or safe_legacy_state)
+        and state.get("skip_contract_validation") == cfg.skip_contract_validation
+        and not state.get("unsafe_resume", False)
+    )
+    row_policy = {
+        "expected_total": len(effective_contracts) if matching_state else None,
+        "allow_partial_false": cfg.allow_partial_false if matching_state else True,
+    }
+    output_addresses, output_needs_repair = load_addresses_from_csv(
+        cfg.output_file, kind="output", **row_policy)
+    failed_addresses, failed_needs_repair = load_addresses_from_csv(
+        cfg.failed_file, kind="failed", **row_policy)
+    existing_rows = bool(output_addresses or failed_addresses)
 
     mismatches: list[str] = []
     if existing_rows:
@@ -1586,9 +1705,9 @@ def prepare_resume(
     # Repair only after verifying the scan fingerprint, so a refused resume
     # never modifies an unrelated set of CSV results.
     if output_needs_repair:
-        repair_resume_csv(cfg.output_file, kind="output", fsync_writes=cfg.fsync_writes)
+        repair_resume_csv(cfg.output_file, kind="output", fsync_writes=cfg.fsync_writes, **row_policy)
     if failed_needs_repair and cfg.resume_failed:
-        repair_resume_csv(cfg.failed_file, kind="failed", fsync_writes=cfg.fsync_writes)
+        repair_resume_csv(cfg.failed_file, kind="failed", fsync_writes=cfg.fsync_writes, **row_policy)
 
     created_at = state.get("created_at") if state else None
     state_payload = {
@@ -1744,7 +1863,7 @@ def check_wallet(cfg: Config, wallet: str, contracts: Sequence[str]) -> CheckRes
     calldata = balance_of_calldata(wallet)
 
     for batch in chunked(contracts, cfg.contract_batch_size):
-        if STOP_EVENT.is_set():
+        if stop_requested():
             return CheckResult(wallet, None, checked, failed, len(contracts), "stopped")
 
         payload = [
@@ -2011,7 +2130,7 @@ def validate_block_tag(value: str) -> str:
     if text.startswith("0x") and len(text) > 2 and all(
         char in "0123456789abcdef" for char in text[2:]
     ):
-        return text
+        return hex(int(text, 16))
     raise argparse.ArgumentTypeError(
         "block tag must be latest/safe/finalized/pending/earliest or a 0x-prefixed block number"
     )
@@ -2232,9 +2351,26 @@ def validate_paths(cfg: Config) -> None:
     if len(set(output_paths)) != len(output_paths):
         raise ValueError("Output, failed, state, and log files must all be different")
 
-    resolved_outputs = set(output_paths)
-    if cfg.input_file.resolve() in resolved_outputs or cfg.contracts_file.resolve() in resolved_outputs:
+    protected_paths = [cfg.input_file.resolve(), cfg.contracts_file.resolve()]
+    if any(path in output_paths for path in protected_paths):
         raise ValueError("Input/contract file must not be reused as output/state/log file")
+
+    # resolve() detects symlinks, but two different hardlinks may refer to the
+    # same inode. Reject those too before logging or deleting anything.
+    existing_ids = set()
+    for path in protected_paths:
+        stat = path.stat()
+        existing_ids.add((stat.st_dev, stat.st_ino))
+    for path in output_paths:
+        if not path.exists():
+            continue
+        if not path.is_file():
+            raise ValueError(f"Output/state/log path is not a regular file: {path}")
+        stat = path.stat()
+        identity = (stat.st_dev, stat.st_ino)
+        if identity in existing_ids:
+            raise ValueError(f"File aliases an input or another output: {path}")
+        existing_ids.add(identity)
 
 
 def _run(argv: Optional[Sequence[str]] = None) -> int:
@@ -2252,8 +2388,6 @@ def _run(argv: Optional[Sequence[str]] = None) -> int:
     )
 
     logging.info("ERC-721 ownership checker v%s", VERSION)
-    chain_id = validate_rpc_nodes(cfg)
-
     addresses = validate_addresses(iter_clean_lines(cfg.input_file), label="wallet address")
     contracts = validate_addresses(iter_clean_lines(cfg.contracts_file), label="contract address")
 
@@ -2267,6 +2401,7 @@ def _run(argv: Optional[Sequence[str]] = None) -> int:
     # The effective contract set can differ between runs (e.g. an address
     # previously had no code, then a contract was deployed there). Validate
     # it before comparing resume fingerprints to avoid stale false negatives.
+    chain_id = validate_rpc_nodes(cfg)
     supplied_contracts = contracts
     contracts = filter_contracts(cfg, contracts)
     if not contracts:
@@ -2283,6 +2418,8 @@ def _run(argv: Optional[Sequence[str]] = None) -> int:
         addresses = [address for address in addresses if address not in completed]
         logging.info("Resume mode: skipped %d completed wallet(s)", before - len(addresses))
 
+    if stop_requested():
+        raise StopRequested("stopped")
     if not addresses:
         logging.info("Nothing to do")
         return 0
@@ -2328,7 +2465,7 @@ def _run(argv: Optional[Sequence[str]] = None) -> int:
     pending: dict[Future[CheckResult], str] = {}
 
     def submit_next(executor: ThreadPoolExecutor) -> bool:
-        if STOP_EVENT.is_set():
+        if stop_requested():
             return False
         try:
             wallet = next(address_iter)
@@ -2356,7 +2493,7 @@ def _run(argv: Optional[Sequence[str]] = None) -> int:
                     return_when=FIRST_COMPLETED,
                 )
                 if not done:
-                    if STOP_EVENT.is_set():
+                    if stop_requested():
                         for future in pending:
                             future.cancel()
                     continue
@@ -2380,6 +2517,11 @@ def _run(argv: Optional[Sequence[str]] = None) -> int:
                             f"worker_crashed: {truncate_error(exc)}",
                         )
 
+                    # Interruption is not an RPC failure. Leave unfinished wallets
+                    # absent from both CSVs so even --resume-failed can retry them.
+                    if result.owns_nft is None and result.error == "stopped":
+                        continue
+
                     log_progress(
                         cfg,
                         stats,
@@ -2392,7 +2534,7 @@ def _run(argv: Optional[Sequence[str]] = None) -> int:
                     )
                     submit_next(executor)
 
-                if STOP_EVENT.is_set():
+                if stop_requested():
                     for future in pending:
                         future.cancel()
     finally:
@@ -2439,7 +2581,7 @@ def _run(argv: Optional[Sequence[str]] = None) -> int:
         rpc["batch_splits"],
     )
 
-    if STOP_EVENT.is_set():
+    if stop_requested():
         logging.warning("Stopped; rerun with the same scan definition to resume")
         return 130
     if uncertain:
@@ -2452,11 +2594,20 @@ def _run(argv: Optional[Sequence[str]] = None) -> int:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     """Run the checker and release RPC sessions even if startup fails."""
+    global STOP_SIGNAL
     STOP_EVENT.clear()
+    STOP_SIGNAL = None
+    previous_handlers = {}
+    if threading.current_thread() is threading.main_thread():
+        for signum in (signal.SIGINT, getattr(signal, "SIGTERM", signal.SIGINT)):
+            previous_handlers[signum] = signal.getsignal(signum)
     try:
-        return _run(argv)
+        result = _run(argv)
+        return 130 if stop_requested() and result == 0 else result
     finally:
         close_all_sessions()
+        for signum, handler in previous_handlers.items():
+            signal.signal(signum, handler)
 
 
 if __name__ == "__main__":
